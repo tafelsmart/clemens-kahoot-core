@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import os, asyncio, random, re, time, aiohttp, psutil, platform
+from dotenv import load_dotenv
 from telegram import (
     Update, LinkPreviewOptions,
     InlineKeyboardButton, InlineKeyboardMarkup,
@@ -10,6 +11,8 @@ from telegram.ext import (
     ContextTypes, filters,
 )
 from playwright.async_api import async_playwright
+
+load_dotenv()
 
 # ═══════════════════════════════════════════════════════════════════
 # CONFIGURATION
@@ -139,6 +142,50 @@ def lockout_msg(remaining):
 
 def escape_html(text):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+_HTML_TOKEN_RE = re.compile(r"<[^>]+>|&[^;]{1,10};|.", re.S)
+
+def split_html_message(text, limit=4000):
+    if len(text) <= limit:
+        return [text]
+
+    chunks = []
+    current = []
+    current_len = 0
+    open_tags = []
+
+    for token in _HTML_TOKEN_RE.findall(text):
+        projected_open = list(open_tags)
+        if token.startswith("</") and token.endswith(">"):
+            name = token[2:-1].strip().lower()
+            if name in projected_open:
+                while projected_open and projected_open[-1] != name:
+                    projected_open.pop()
+                if projected_open:
+                    projected_open.pop()
+        elif (token.startswith("<") and token.endswith(">")
+              and not token.startswith("<!") and not token.endswith("/>")):
+            name = token[1:-1].strip().split()[0].lower()
+            if name:
+                projected_open.append(name)
+
+        closing_after = sum(len(t) + 3 for t in projected_open)
+        if current_len + len(token) + closing_after > limit and current:
+            chunks.append(
+                "".join(current) + "".join("</" + t + ">" for t in reversed(open_tags))
+            )
+            current = ["<" + t + ">" for t in open_tags]
+            current_len = sum(len(t) + 2 for t in open_tags)
+
+        current.append(token)
+        current_len += len(token)
+        open_tags = projected_open
+
+    if current:
+        chunks.append(
+            "".join(current) + "".join("</" + t + ">" for t in reversed(open_tags))
+        )
+    return chunks
 
 def get_cfg(ud):
     cfg = dict(DEFAULT_CONFIG)
@@ -294,11 +341,6 @@ async def start_wizard(update, context):
         await update.message.reply_text(lockout_msg(remaining), parse_mode="HTML")
         return ConversationHandler.END
 
-    await execute_nuke(update, context, silent=True)
-    context.user_data.clear()
-    for k, v in DEFAULT_CONFIG.items():
-        context.user_data[k] = v
-
     await update.message.reply_text(
         "👑 <b>IMPERIAL CORE  v11</b>\n"
         "─────────────────────\n"
@@ -308,6 +350,10 @@ async def start_wizard(update, context):
         parse_mode="HTML",
     )
     return AWAIT_AUTH_PIN
+
+async def cancel_auth(update, context):
+    await update.message.reply_text("❌ Cancelled. /start for new setup.")
+    return ConversationHandler.END
 
 async def process_auth_pin(update, context):
     chat_id   = update.effective_chat.id
@@ -321,6 +367,9 @@ async def process_auth_pin(update, context):
 
     if pin == AUTH_PIN:
         AUTH_LOCKOUTS[chat_id]["attempts"] = 0
+        await execute_nuke(update, context, silent=True)
+        for k, v in DEFAULT_CONFIG.items():
+            context.user_data[k] = list(v) if isinstance(v, list) else v
         await update.message.reply_text("✅ <b>Access granted</b>", parse_mode="HTML")
         return await send_dashboard(update, context)
     else:
@@ -343,11 +392,11 @@ async def process_auth_pin(update, context):
 # ═══════════════════════════════════════════════════════════════════
 async def dashboard_callback(update, context):
     query = update.callback_query
-    await query.answer()
     data  = query.data
     ud    = context.user_data
 
     if data == "noop":
+        await query.answer()
         return CONFIG_DASHBOARD
 
     TOGGLES = {
@@ -364,6 +413,7 @@ async def dashboard_callback(update, context):
     if data in TOGGLES:
         key, default = TOGGLES[data]
         ud[key] = not ud.get(key, default)
+        await query.answer()
         await refresh_dashboard(query, context)
         return CONFIG_DASHBOARD
 
@@ -408,12 +458,13 @@ async def dashboard_callback(update, context):
 
     if data == "reset_config":
         for k, v in DEFAULT_CONFIG.items():
-            ud[k] = v
+            ud[k] = list(v) if isinstance(v, list) else v
         await query.answer("🔄 Reset!")
         await refresh_dashboard(query, context)
         return CONFIG_DASHBOARD
 
     if data == "cancel":
+        await query.answer()
         await query.edit_message_text(
             "❌ <b>Cancelled.</b>\n/start for new setup.",
             parse_mode="HTML"
@@ -425,6 +476,7 @@ async def dashboard_callback(update, context):
         if not c["pin"]:
             await query.answer("⚠️ Set PIN first!", show_alert=True)
             return CONFIG_DASHBOARD
+        await query.answer("🚀 Launched!")
         return await do_launch(query, context, c)
 
     # Input Dialogs
@@ -485,12 +537,14 @@ async def dashboard_callback(update, context):
     }
     if data in PROMPTS:
         next_state, prompt = PROMPTS[data]
+        await query.answer()
         await query.edit_message_text(
             prompt + "\n\n<i>/cancel = back</i>",
             parse_mode="HTML",
         )
         return next_state
 
+    await query.answer()
     return CONFIG_DASHBOARD
 
 # ═══════════════════════════════════════════════════════════════════
@@ -578,10 +632,10 @@ async def recv_delay_max(update, context):
     dmin = context.user_data.get("delay_min", 0.1)
     try:
         val = float(update.message.text.strip().replace(",", "."))
-        if val < dmin: raise ValueError
+        if not (dmin <= val <= 30.0): raise ValueError
         context.user_data["delay_max"] = round(val, 1)
     except ValueError:
-        await update.message.reply_text("❌ Must be ≥ " + str(dmin) + "s:")
+        await update.message.reply_text("❌ Must be between " + str(dmin) + "s and 30.0s:")
         return EDIT_DELAY_MAX
     await update.message.reply_text(
         "✅ Delay: <code>" + str(dmin) + "s – " + str(context.user_data["delay_max"]) + "s</code>",
@@ -661,7 +715,7 @@ async def do_launch(query, context, c):
         config=config, bot=context.bot, chat_id=chat_id,
     )
     ACTIVE_ENGINE_TASKS[chat_id] = engine
-    asyncio.create_task(engine.start_flooding())
+    engine.task = asyncio.create_task(engine.start_flooding())
 
     yn  = lambda v: "ON" if v else "OFF"
     txt = (
@@ -698,6 +752,8 @@ class TelegramKahootEngine:
         self.chat_id        = chat_id
         self.uuid_extracted = bool(quiz_id)
         self.stop_event     = asyncio.Event()
+        self.task           = None
+        self._extract_lock  = asyncio.Lock()
 
         ANSWERS_PER_CHAT.setdefault(chat_id, {})
         self.answers = ANSWERS_PER_CHAT[chat_id]
@@ -857,17 +913,17 @@ class TelegramKahootEngine:
                     return False
 
                 data      = await res.json()
-                questions = data.get("questions", [])
-                title     = data.get("title", "Unknown")
+                questions = data.get("questions") or []
+                title     = data.get("title") or "Unknown"
 
                 for idx, q in enumerate(questions):
-                    q_text  = re_tag.sub("", q.get("question", "")).strip()
+                    q_text  = re_tag.sub("", q.get("question") or "").strip()
                     q_type  = q.get("type", "quiz")
-                    choices = q.get("choices", [])
+                    choices = q.get("choices") or []
                     c_idx, c_text, c_texts = -1, "", []
 
                     for i, ch in enumerate(choices):
-                        ans        = re_tag.sub("", ch.get("answer", "")).strip()
+                        ans        = re_tag.sub("", ch.get("answer") or "").strip()
                         is_correct = ch.get("correct", False)
                         if is_correct:
                             c_idx, c_text = i, ans
@@ -886,7 +942,7 @@ class TelegramKahootEngine:
                 await self.log_quiz_loaded(title, len(questions), source)
 
                 SHAPES = {0: "🔴", 1: "🔵", 2: "🟡", 3: "🟢"}
-                chunk, chunk_len = ["📖 <b>Answer Overview</b>"], 30
+                overview = ["📖 <b>Answer Overview</b>"]
 
                 for f_idx, it in self.answers.items():
                     raw_q  = it["text"][:75] + ("…" if len(it["text"]) > 75 else "")
@@ -899,15 +955,10 @@ class TelegramKahootEngine:
                     else:
                         sym    = SHAPES.get(it["correct_index"], "⬜")
                         line_a = "  ✅ " + sym + "  <code>" + escape_html(it["correct_text"]) + "</code>"
-                    entry = line_q + "\n" + line_a
-                    if chunk_len + len(entry) > 3800:
-                        await self.send("\n".join(chunk))
-                        chunk, chunk_len = [], 0
-                    chunk.append(entry)
-                    chunk_len += len(entry)
+                    overview.append(line_q + "\n" + line_a)
 
-                if chunk:
-                    await self.send("\n".join(chunk))
+                for part in split_html_message("\n".join(overview), 3800):
+                    await self.send(part)
 
                 self.uuid_extracted = True
                 return True
@@ -919,14 +970,17 @@ class TelegramKahootEngine:
     async def extract_uuid_from_dom(self, page):
         if self.uuid_extracted:
             return
-        try:
-            uuid = await page.evaluate(
-                "() => window.Kahoot?.quizId ?? window.gameState?.quizId ?? null"
-            )
-            if uuid and len(uuid) > 10:
-                await self.fetch_answers(uuid, source="Auto-Espionage")
-        except Exception:
-            pass
+        async with self._extract_lock:
+            if self.uuid_extracted:
+                return
+            try:
+                uuid = await page.evaluate(
+                    "() => window.Kahoot?.quizId ?? window.gameState?.quizId ?? null"
+                )
+                if uuid and len(uuid) > 10:
+                    await self.fetch_answers(uuid, source="Auto-Espionage")
+            except Exception:
+                pass
 
     async def read_player_names_from_dom(self, page):
         try:
@@ -1106,14 +1160,17 @@ class TelegramKahootEngine:
                 lst = ACTIVE_CONTEXTS.get(chat_str, [])
                 if ctx in lst:
                     lst.remove(ctx)
+                if not lst:
+                    ACTIVE_CONTEXTS.pop(chat_str, None)
             try:
                 await ctx.close()
             except Exception:
                 pass
 
         while not self.stop_event.is_set():
-            ctx    = None
-            rejoin = False
+            ctx         = None
+            action_task = None
+            rejoin      = False
             try:
                 locale_cfg = random.choice(LOCALES) if self.config.get("geo_spoof", True) else LOCALES[0]
 
@@ -1217,6 +1274,14 @@ class TelegramKahootEngine:
             except Exception:
                 pass
             finally:
+                if action_task is not None:
+                    action_task.cancel()
+                    try:
+                        await action_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
                 if ctx is not None:
                     await _close_ctx(ctx)
 
@@ -1247,30 +1312,39 @@ class TelegramKahootEngine:
         podium_slots = c.get("podium_slots", 2) if c.get("podium_enabled") else 0
         carpet_mode  = c.get("carpet_enabled") and c.get("carpet_text")
 
-        async with async_playwright() as pw:
-            browser    = await pw.chromium.launch(headless=True)
-            batch_size = c.get("batch_size", 5)
-            tasks      = []
+        try:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                try:
+                    batch_size = c.get("batch_size", 5)
+                    tasks      = []
 
-            for i, name in enumerate(names, start=1):
-                if self.stop_event.is_set():
-                    break
-                is_elite = (i <= podium_slots)
-                tasks.append(asyncio.create_task(
-                    self.launch_bot(browser, i, name, is_elite=is_elite)
-                ))
-                if carpet_mode:
-                    await asyncio.sleep(random.uniform(0.8, 1.5))
-                elif i % batch_size == 0:
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
+                    for i, name in enumerate(names, start=1):
+                        if self.stop_event.is_set():
+                            break
+                        is_elite = (i <= podium_slots)
+                        tasks.append(asyncio.create_task(
+                            self.launch_bot(browser, i, name, is_elite=is_elite)
+                        ))
+                        if carpet_mode:
+                            await asyncio.sleep(random.uniform(0.8, 1.5))
+                        elif i % batch_size == 0:
+                            await asyncio.sleep(random.uniform(1.5, 2.5))
 
-            await asyncio.gather(*tasks, return_exceptions=True)
-            try:
-                await browser.close()
-            except Exception:
-                pass
-
-        await self.log_mission_end()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                finally:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+        except Exception as e:
+            await self.send(
+                "❌ <b>Mission Error</b>\n<code>" + escape_html(str(e)) + "</code>"
+            )
+        finally:
+            if ACTIVE_ENGINE_TASKS.get(self.chat_id) is self:
+                ACTIVE_ENGINE_TASKS.pop(self.chat_id, None)
+            await self.log_mission_end()
 
 # ═══════════════════════════════════════════════════════════════════
 # EMERGENCY STOP
@@ -1385,8 +1459,8 @@ async def cmd_answers(update, context):
                 return
 
             data      = await res.json()
-            questions = data.get("questions", [])
-            title     = escape_html(data.get("title", "Unknown"))
+            questions = data.get("questions") or []
+            title     = escape_html(data.get("title") or "Unknown")
 
             lines = [
                 "👑 <b>Quiz Extracted</b>",
@@ -1397,14 +1471,14 @@ async def cmd_answers(update, context):
             ]
 
             for idx, q in enumerate(questions):
-                q_text  = escape_html(re_tag.sub("", q.get("question", "")).strip())
+                q_text  = escape_html(re_tag.sub("", q.get("question") or "").strip())
                 q_type  = q.get("type", "quiz")
-                choices = q.get("choices", [])
+                choices = q.get("choices") or []
 
                 lines.append("\n<b>" + str(idx + 1) + ".</b> <i>" + q_text + "</i>")
                 correct = []
                 for c_idx, ch in enumerate(choices):
-                    ans = escape_html(re_tag.sub("", ch.get("answer", "")).strip())
+                    ans = escape_html(re_tag.sub("", ch.get("answer") or "").strip())
                     if ch.get("correct", False):
                         label = ("🔵 True" if c_idx == 0 else "🔴 False") if q_type == "true_false" else SHAPES.get(c_idx, "❓")
                         correct.append("<b>" + ans + "</b>  " + label)
@@ -1414,8 +1488,8 @@ async def cmd_answers(update, context):
                 lines.append("💡 " + ("  ·  ".join(correct) if correct else "<i>none</i>"))
 
             full = "\n".join(lines)
-            for i in range(0, len(full), 4000):
-                await update.message.reply_text(full[i:i + 4000], parse_mode="HTML")
+            for part in split_html_message(full, 3800):
+                await update.message.reply_text(part, parse_mode="HTML")
 
     except Exception as e:
         await update.message.reply_text("❌ <code>" + escape_html(str(e)) + "</code>", parse_mode="HTML")
@@ -1435,7 +1509,8 @@ def main():
     wizard = ConversationHandler(
         entry_points=[CommandHandler("start", start_wizard)],
         states={
-            AWAIT_AUTH_PIN:    [MessageHandler(filters.TEXT & ~filters.COMMAND, process_auth_pin)],
+            AWAIT_AUTH_PIN:    [MessageHandler(filters.TEXT & ~filters.COMMAND, process_auth_pin),
+                                CommandHandler("cancel", cancel_auth)],
             CONFIG_DASHBOARD:  [CallbackQueryHandler(dashboard_callback)],
             EDIT_PIN:          [MessageHandler(filters.TEXT & ~filters.COMMAND, recv_pin),
                                 CommandHandler("cancel", recv_cancel)],
