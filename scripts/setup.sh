@@ -158,11 +158,8 @@ log "Installing Python dependencies..."
 pip install --quiet -r requirements.txt
 
 log "Installing Playwright browser (Chromium)..."
-if ! python3 -m playwright install --dry-run chromium >/dev/null 2>&1; then
-    playwright install chromium
-else
-    ok "Chromium already installed for Playwright."
-fi
+python3 -m playwright install chromium
+ok "Chromium ready for Playwright."
 
 # ---------- 6. Store credentials securely ---------------------------------
 ENV_FILE="${PROJECT_DIR}/.env"
